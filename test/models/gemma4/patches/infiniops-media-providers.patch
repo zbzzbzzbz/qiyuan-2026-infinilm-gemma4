@@ -1,0 +1,904 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 9cb730f..f401808 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -478,6 +478,11 @@ if(WITH_METAX)
+     target_sources(infiniops PRIVATE ${METAX_SOURCES})
+ 
+     target_include_directories(infiniops PUBLIC "${MACA_PATH}/include")
++    # The MACA CUDA compatibility headers emit wcuda* runtime calls.
++    find_library(MACA_CUDA_RUNTIME_LIB NAMES runtime_cu
++        HINTS "${MACA_PATH}/lib" "${MACA_PATH}/lib64" REQUIRED)
++    target_link_libraries(infiniops PRIVATE ${MACA_CUDA_RUNTIME_LIB})
++
+     target_link_libraries(infiniops PUBLIC 
+         ${MACA_RUNTIME_LIB} 
+         ${MACA_DNN_LIB} 
+diff --git a/src/native/cuda/metax/blas_utils.h b/src/native/cuda/metax/blas_utils.h
+index 6095cd7..5f794d5 100644
+--- a/src/native/cuda/metax/blas_utils.h
++++ b/src/native/cuda/metax/blas_utils.h
+@@ -5,6 +5,7 @@
+ #include <mcblas/mcblas.h>
+ // clang-format on
+ 
++#include "base/gemm.h"
+ #include "data_type.h"
+ #include "native/cuda/blas_utils.h"
+ 
+@@ -23,6 +24,13 @@ struct BlasUtils<Device::Type::kMetax> {
+       return MCBLAS_COMPUTE_32F;
+     return MCBLAS_COMPUTE_32F_FAST_TF32;
+   }
++
++  static auto GetComputeType(DataType dtype,
++                             GemmConfig::Fp32Precision precision) {
++    if (precision == GemmConfig::Fp32Precision::FullFp32)
++      return MCBLAS_COMPUTE_32F;
++    return GetComputeType(dtype);
++  }
+ };
+ 
+ }  // namespace infini::ops
+diff --git a/src/native/cuda/metax/mcdnn_pointwise.h b/src/native/cuda/metax/mcdnn_pointwise.h
+new file mode 100644
+index 0000000..b1a5fc5
+--- /dev/null
++++ b/src/native/cuda/metax/mcdnn_pointwise.h
+@@ -0,0 +1,193 @@
++#ifndef INFINI_OPS_METAX_MCDNN_POINTWISE_H_
++#define INFINI_OPS_METAX_MCDNN_POINTWISE_H_
++
++#if __has_include(<mcdnn/mcdnn.h>)
++#include <mcdnn/mcdnn.h>
++#elif __has_include(<mcdnn.h>)
++#include <mcdnn.h>
++#elif __has_include(<mcdnn/mcdnn_ops_infer.h>)
++#include <mcdnn/mcdnn_ops_infer.h>
++#else
++#include <mcdnn_ops_infer.h>
++#endif
++
++#include <cuda_runtime.h>
++
++#include <cstddef>
++#include <limits>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++
++#include "native/cuda/metax/caster.cuh"
++#include "native/cuda/ops/pointwise/contiguous.h"
++
++namespace infini::ops::metax_pointwise {
++
++inline constexpr auto kDevice = Device::Type::kMetax;
++inline constexpr float kOne = 1.0f;
++inline constexpr float kZero = 0.0f;
++
++inline void Check(mcdnnStatus_t status, const char* operation) {
++  if (status != MCDNN_STATUS_SUCCESS) {
++    throw std::runtime_error(std::string(operation) + ": " +
++                             mcdnnGetErrorString(status));
++  }
++}
++
++inline void Check(cudaError_t status, const char* operation) {
++  if (status != cudaSuccess) {
++    throw std::runtime_error(std::string(operation) + ": " +
++                             cudaGetErrorString(status));
++  }
++}
++
++template <typename Desc, auto Create, auto Destroy>
++class Descriptor {
++ public:
++  Descriptor() { Check(Create(&desc_), "creating an mcDNN descriptor"); }
++  ~Descriptor() { Destroy(desc_); }
++
++  Descriptor(const Descriptor&) = delete;
++  Descriptor& operator=(const Descriptor&) = delete;
++
++  Desc get() const { return desc_; }
++
++ private:
++  Desc desc_{};
++};
++
++class DeviceScope {
++ public:
++  explicit DeviceScope(int device) {
++    Check(cudaGetDevice(&previous_), "getting the current MACA device");
++    if (previous_ != device) {
++      Check(cudaSetDevice(device), "selecting the MACA device");
++      restore_ = true;
++    }
++  }
++
++  ~DeviceScope() {
++    if (restore_) cudaSetDevice(previous_);
++  }
++
++  DeviceScope(const DeviceScope&) = delete;
++  DeviceScope& operator=(const DeviceScope&) = delete;
++
++ private:
++  int previous_{};
++  bool restore_{};
++};
++
++class DeviceResources {
++ public:
++  explicit DeviceResources(int device) : device_(device) {
++    Check(mcdnnCreate(&handle_), "mcdnnCreate");
++  }
++
++  ~DeviceResources() {
++    int previous;
++    if (cudaGetDevice(&previous) != cudaSuccess) return;
++    if (previous != device_ && cudaSetDevice(device_) != cudaSuccess) return;
++    mcdnnDestroy(handle_);
++    if (previous != device_) cudaSetDevice(previous);
++  }
++
++  DeviceResources(const DeviceResources&) = delete;
++  DeviceResources& operator=(const DeviceResources&) = delete;
++
++  mcdnnHandle_t handle() const { return handle_; }
++
++ private:
++  int device_;
++  mcdnnHandle_t handle_{};
++};
++
++class Context {
++ public:
++  Context(int device, void* stream)
++      : device_(device),
++        stream_(static_cast<cudaStream_t>(stream)),
++        resources_(GetResources(device)) {
++    Check(mcdnnSetStream(handle(), reinterpret_cast<mcStream_t>(stream_)),
++          "mcdnnSetStream");
++  }
++
++  mcdnnHandle_t handle() const { return resources_.handle(); }
++
++ private:
++  static DeviceResources& GetResources(int device) {
++    thread_local std::unordered_map<int, std::unique_ptr<DeviceResources>>
++        resources;
++    auto& entry = resources[device];
++    if (!entry) entry = std::make_unique<DeviceResources>(device);
++    return *entry;
++  }
++
++  DeviceScope device_;
++  cudaStream_t stream_;
++  DeviceResources& resources_;
++};
++
++using TensorDesc =
++    Descriptor<mcdnnTensorDescriptor_t, mcdnnCreateTensorDescriptor,
++               mcdnnDestroyTensorDescriptor>;
++using OpDesc =
++    Descriptor<mcdnnOpTensorDescriptor_t, mcdnnCreateOpTensorDescriptor,
++               mcdnnDestroyOpTensorDescriptor>;
++using ActivationDesc =
++    Descriptor<mcdnnActivationDescriptor_t, mcdnnCreateActivationDescriptor,
++               mcdnnDestroyActivationDescriptor>;
++
++inline bool Fits(const Tensor& tensor) {
++  return tensor.numel() <=
++         static_cast<std::size_t>(std::numeric_limits<int>::max());
++}
++
++inline void SetTensor(const TensorDesc& desc, DataType dtype, int size) {
++  const auto native_type =
++      dtype == DataType::kFloat32 ? MCDNN_DATA_FLOAT : MCDNN_DATA_BFLOAT16;
++  Check(mcdnnSetTensor4dDescriptor(desc.get(), MCDNN_TENSOR_NCHW, native_type,
++                                   1, 1, 1, size),
++        "mcdnnSetTensor4dDescriptor");
++}
++
++inline void RequireStorage(const Tensor& input, const Tensor& output) {
++  if (!input.data() || !output.data()) {
++    throw std::invalid_argument("mcDNN pointwise requires allocated storage");
++  }
++}
++
++class Binary {
++ public:
++  Binary(mcdnnHandle_t handle, DataType input_type, DataType output_type,
++         int size, int other_size)
++      : handle_(handle) {
++    SetTensor(input_, input_type, size);
++    SetTensor(other_, input_type, other_size);
++    SetTensor(output_, output_type, size);
++  }
++
++  void Run(mcdnnOpTensorOp_t operation, const void* input, const void* other,
++           void* output, mcdnnNanPropagation_t nan = MCDNN_NOT_PROPAGATE_NAN,
++           float scale = kOne) {
++    Check(
++        mcdnnSetOpTensorDescriptor(op_.get(), operation, MCDNN_DATA_FLOAT, nan),
++        "mcdnnSetOpTensorDescriptor");
++    Check(mcdnnOpTensor(handle_, op_.get(), &scale, input_.get(), input, &scale,
++                        other_.get(), other, &kZero, output_.get(), output),
++          "mcdnnOpTensor");
++  }
++
++ private:
++  mcdnnHandle_t handle_;
++  TensorDesc input_;
++  TensorDesc other_;
++  TensorDesc output_;
++  OpDesc op_;
++};
++
++}  // namespace infini::ops::metax_pointwise
++
++#endif
+diff --git a/src/native/cuda/metax/ops/cast/contiguous.h b/src/native/cuda/metax/ops/cast/contiguous.h
+new file mode 100644
+index 0000000..868f7a2
+--- /dev/null
++++ b/src/native/cuda/metax/ops/cast/contiguous.h
+@@ -0,0 +1,35 @@
++#ifndef INFINI_OPS_METAX_CAST_CONTIGUOUS_H_
++#define INFINI_OPS_METAX_CAST_CONTIGUOUS_H_
++
++#include "native/cuda/metax/mcdnn_pointwise.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Cast, Device::Type::kMetax> : public Cast {
++ public:
++  using Cast::Cast;
++
++  static bool supports(const Tensor input, const Tensor out) {
++    return metax_pointwise::Fits(input) &&
++           ContiguousCast<Device::Type::kMetax>::supports(input, out);
++  }
++
++  void operator()(const Tensor input, Tensor out) const override {
++    using namespace metax_pointwise;
++    if (!supports(input, out)) {
++      throw std::invalid_argument("mcDNN Cast requires contiguous BF16/FP32");
++    }
++    if (!out.numel()) return;
++    RequireStorage(input, out);
++    Context ctx(out.device().index(), stream_);
++    const auto size = static_cast<int>(out.numel());
++    // max(x, x) leaves the value intact while mcDNN converts its output type.
++    Binary(ctx.handle(), input.dtype(), out.dtype(), size, size)
++        .Run(MCDNN_OP_TENSOR_MAX, input.data(), input.data(), out.data(),
++             MCDNN_PROPAGATE_NAN);
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/metax/ops/clamp/contiguous.h b/src/native/cuda/metax/ops/clamp/contiguous.h
+new file mode 100644
+index 0000000..958f264
+--- /dev/null
++++ b/src/native/cuda/metax/ops/clamp/contiguous.h
+@@ -0,0 +1,42 @@
++#ifndef INFINI_OPS_METAX_CLAMP_CONTIGUOUS_H_
++#define INFINI_OPS_METAX_CLAMP_CONTIGUOUS_H_
++
++#include "native/cuda/metax/mcdnn_pointwise.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Clamp, Device::Type::kMetax, 9>
++    : public ContiguousClamp<Device::Type::kMetax> {
++ public:
++  using Base = ContiguousClamp<Device::Type::kMetax>;
++  using Base::Base;
++  using Base::operator();
++
++  void operator()(const Tensor input, const std::optional<Tensor> min,
++                  const std::optional<Tensor> max, Tensor out) const override {
++    using namespace metax_pointwise;
++    if (!min || !Fits(input)) {
++      Base::operator()(input, min, max, out);
++      return;
++    }
++    if (!Base::supports(input, min, max, out)) {
++      throw std::invalid_argument("mcDNN Clamp requires device scalar bounds");
++    }
++    if (!out.numel()) return;
++    RequireStorage(input, out);
++    if ((min && !min->data()) || (max && !max->data())) {
++      throw std::invalid_argument("mcDNN Clamp requires allocated bounds");
++    }
++    Context ctx(out.device().index(), stream_);
++    Binary binary(ctx.handle(), input.dtype(), out.dtype(),
++                  static_cast<int>(out.numel()), 1);
++    binary.Run(MCDNN_OP_TENSOR_MAX, input.data(), min->data(), out.data());
++    if (max) {
++      binary.Run(MCDNN_OP_TENSOR_MIN, out.data(), max->data(), out.data());
++    }
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/metax/ops/div/contiguous.h b/src/native/cuda/metax/ops/div/contiguous.h
+new file mode 100644
+index 0000000..e135f5a
+--- /dev/null
++++ b/src/native/cuda/metax/ops/div/contiguous.h
+@@ -0,0 +1,43 @@
++#ifndef INFINI_OPS_METAX_DIV_CONTIGUOUS_H_
++#define INFINI_OPS_METAX_DIV_CONTIGUOUS_H_
++
++#include <cmath>
++
++#include "native/cuda/metax/mcdnn_pointwise.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Div, Device::Type::kMetax, 9>
++    : public ContiguousScalarDiv<Device::Type::kMetax> {
++ public:
++  using Base = ContiguousScalarDiv<Device::Type::kMetax>;
++  using Base::Base;
++  using Base::operator();
++
++  void operator()(const Tensor input, double divisor,
++                  Tensor out) const override {
++    using namespace metax_pointwise;
++    const auto value = static_cast<float>(divisor);
++    const auto inverse = std::isnormal(value) ? 1.f / value : 0.f;
++    if (!std::isnormal(inverse) || !Fits(input)) {
++      Base::operator()(input, divisor, out);
++      return;
++    }
++    if (!Base::supports(input, divisor, out)) {
++      throw std::invalid_argument(
++          "mcDNN Div requires matching contiguous tensors");
++    }
++    if (!out.numel()) return;
++    RequireStorage(input, out);
++    Context ctx(out.device().index(), stream_);
++    const auto size = static_cast<int>(input.numel());
++    // The SDK scales both operands in FP32 before the maximum and cast.
++    Binary(ctx.handle(), input.dtype(), out.dtype(), size, size)
++        .Run(MCDNN_OP_TENSOR_MAX, input.data(), input.data(), out.data(),
++             MCDNN_PROPAGATE_NAN, inverse);
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/metax/ops/gemm/mcblas.h b/src/native/cuda/metax/ops/gemm/mcblas.h
+index c1ae08d..26aa32d 100644
+--- a/src/native/cuda/metax/ops/gemm/mcblas.h
++++ b/src/native/cuda/metax/ops/gemm/mcblas.h
+@@ -1,6 +1,8 @@
+ #ifndef INFINI_OPS_METAX_GEMM_MCBLAS_H_
+ #define INFINI_OPS_METAX_GEMM_MCBLAS_H_
+ 
++#include <tuple>
++
+ #include "native/cuda/metax/blas.h"
+ #include "native/cuda/ops/gemm/blas.h"
+ 
+@@ -11,6 +13,14 @@ class Operator<Gemm, Device::Type::kMetax>
+     : public BlasGemm<Blas<Device::Type::kMetax>> {
+  public:
+   using BlasGemm<Blas<Device::Type::kMetax>>::BlasGemm;
++
++  template <typename... Tail>
++  static bool supports(const Config& config, const Tensor a, const Tensor b,
++                       const Tail&... tail) {
++    static_assert(sizeof...(Tail) == 1 || sizeof...(Tail) == 6);
++    const auto& y = std::get<sizeof...(Tail) - 1>(std::tie(tail...));
++    return GemmConfig::SupportsMetadata(config, a, b, y);
++  }
+ };
+ 
+ }  // namespace infini::ops
+diff --git a/src/native/cuda/metax/ops/softplus/contiguous.h b/src/native/cuda/metax/ops/softplus/contiguous.h
+new file mode 100644
+index 0000000..08c2583
+--- /dev/null
++++ b/src/native/cuda/metax/ops/softplus/contiguous.h
+@@ -0,0 +1,14 @@
++#ifndef INFINI_OPS_METAX_SOFTPLUS_CONTIGUOUS_H_
++#define INFINI_OPS_METAX_SOFTPLUS_CONTIGUOUS_H_
++#include "native/cuda/metax/caster.cuh"
++#include "native/cuda/ops/pointwise/contiguous.h"
++
++namespace infini::ops {
++template <>
++class Operator<Softplus, Device::Type::kMetax, 9>
++    : public ContiguousSoftplus<Device::Type::kMetax> {
++ public:
++  using ContiguousSoftplus<Device::Type::kMetax>::ContiguousSoftplus;
++};
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/metax/ops/tanh/contiguous.h b/src/native/cuda/metax/ops/tanh/contiguous.h
+new file mode 100644
+index 0000000..5c96c8d
+--- /dev/null
++++ b/src/native/cuda/metax/ops/tanh/contiguous.h
+@@ -0,0 +1,41 @@
++#ifndef INFINI_OPS_METAX_TANH_CONTIGUOUS_H_
++#define INFINI_OPS_METAX_TANH_CONTIGUOUS_H_
++
++#include "native/cuda/metax/mcdnn_pointwise.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Tanh, Device::Type::kMetax, 9> : public Tanh {
++ public:
++  using Tanh::Tanh;
++
++  static bool supports(const Tensor input, const Tensor out) {
++    return metax_pointwise::Fits(input) &&
++           ContiguousTanh<Device::Type::kMetax>::supports(input, out);
++  }
++
++  void operator()(const Tensor input, Tensor out) const override {
++    using namespace metax_pointwise;
++    if (!supports(input, out)) {
++      throw std::invalid_argument(
++          "mcDNN Tanh requires matching contiguous tensors");
++    }
++    if (!out.numel()) return;
++    RequireStorage(input, out);
++    Context ctx(out.device().index(), stream_);
++    TensorDesc desc;
++    SetTensor(desc, input.dtype(), static_cast<int>(input.numel()));
++    ActivationDesc activation;
++    Check(mcdnnSetActivationDescriptor(activation.get(), MCDNN_ACTIVATION_TANH,
++                                       MCDNN_PROPAGATE_NAN, 0.0),
++          "mcdnnSetActivationDescriptor");
++    Check(mcdnnActivationForward(ctx.handle(), activation.get(), &kOne,
++                                 desc.get(), input.data(), &kZero, desc.get(),
++                                 out.data()),
++          "mcdnnActivationForward(Tanh)");
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/nvidia/ops/clamp/contiguous.h b/src/native/cuda/nvidia/ops/clamp/contiguous.h
+new file mode 100644
+index 0000000..e9af833
+--- /dev/null
++++ b/src/native/cuda/nvidia/ops/clamp/contiguous.h
+@@ -0,0 +1,14 @@
++#ifndef INFINI_OPS_NVIDIA_CLAMP_CONTIGUOUS_H_
++#define INFINI_OPS_NVIDIA_CLAMP_CONTIGUOUS_H_
++#include "native/cuda/nvidia/caster.cuh"
++#include "native/cuda/ops/pointwise/contiguous.h"
++
++namespace infini::ops {
++template <>
++class Operator<Clamp, Device::Type::kNvidia, 9>
++    : public ContiguousClamp<Device::Type::kNvidia> {
++ public:
++  using ContiguousClamp<Device::Type::kNvidia>::ContiguousClamp;
++};
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/nvidia/ops/div/contiguous.h b/src/native/cuda/nvidia/ops/div/contiguous.h
+new file mode 100644
+index 0000000..0da42e9
+--- /dev/null
++++ b/src/native/cuda/nvidia/ops/div/contiguous.h
+@@ -0,0 +1,14 @@
++#ifndef INFINI_OPS_NVIDIA_DIV_CONTIGUOUS_H_
++#define INFINI_OPS_NVIDIA_DIV_CONTIGUOUS_H_
++#include "native/cuda/nvidia/caster.cuh"
++#include "native/cuda/ops/pointwise/contiguous.h"
++
++namespace infini::ops {
++template <>
++class Operator<Div, Device::Type::kNvidia, 9>
++    : public ContiguousScalarDiv<Device::Type::kNvidia> {
++ public:
++  using ContiguousScalarDiv<Device::Type::kNvidia>::ContiguousScalarDiv;
++};
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/nvidia/ops/softplus/contiguous.h b/src/native/cuda/nvidia/ops/softplus/contiguous.h
+new file mode 100644
+index 0000000..5d14007
+--- /dev/null
++++ b/src/native/cuda/nvidia/ops/softplus/contiguous.h
+@@ -0,0 +1,14 @@
++#ifndef INFINI_OPS_NVIDIA_SOFTPLUS_CONTIGUOUS_H_
++#define INFINI_OPS_NVIDIA_SOFTPLUS_CONTIGUOUS_H_
++#include "native/cuda/nvidia/caster.cuh"
++#include "native/cuda/ops/pointwise/contiguous.h"
++
++namespace infini::ops {
++template <>
++class Operator<Softplus, Device::Type::kNvidia, 9>
++    : public ContiguousSoftplus<Device::Type::kNvidia> {
++ public:
++  using ContiguousSoftplus<Device::Type::kNvidia>::ContiguousSoftplus;
++};
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/nvidia/ops/tanh/contiguous.h b/src/native/cuda/nvidia/ops/tanh/contiguous.h
+new file mode 100644
+index 0000000..3683044
+--- /dev/null
++++ b/src/native/cuda/nvidia/ops/tanh/contiguous.h
+@@ -0,0 +1,14 @@
++#ifndef INFINI_OPS_NVIDIA_TANH_CONTIGUOUS_H_
++#define INFINI_OPS_NVIDIA_TANH_CONTIGUOUS_H_
++#include "native/cuda/nvidia/caster.cuh"
++#include "native/cuda/ops/pointwise/contiguous.h"
++
++namespace infini::ops {
++template <>
++class Operator<Tanh, Device::Type::kNvidia, 9>
++    : public ContiguousTanh<Device::Type::kNvidia> {
++ public:
++  using ContiguousTanh<Device::Type::kNvidia>::ContiguousTanh;
++};
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/cuda/ops/gemm/blas.h b/src/native/cuda/ops/gemm/blas.h
+index 1a1c996..352da04 100644
+--- a/src/native/cuda/ops/gemm/blas.h
++++ b/src/native/cuda/ops/gemm/blas.h
+@@ -55,7 +55,8 @@ class BlasGemm : public Gemm {
+     const void* beta_ptr{GetBetaPtr(beta_value, y.dtype())};
+     auto compute_type =
+         BlasUtils<Backend::kDeviceType>::GetComputeType(y.dtype());
+-    if constexpr (Backend::kDeviceType == Device::Type::kNvidia) {
++    if constexpr (Backend::kDeviceType == Device::Type::kNvidia ||
++                  Backend::kDeviceType == Device::Type::kMetax) {
+       compute_type = BlasUtils<Backend::kDeviceType>::GetComputeType(
+           y.dtype(), fp32_precision(a, b, y));
+     }
+diff --git a/src/native/cuda/ops/pointwise/contiguous.h b/src/native/cuda/ops/pointwise/contiguous.h
+new file mode 100644
+index 0000000..fc9c929
+--- /dev/null
++++ b/src/native/cuda/ops/pointwise/contiguous.h
+@@ -0,0 +1,330 @@
++#ifndef INFINI_OPS_CUDA_CONTIGUOUS_POINTWISE_H_
++#define INFINI_OPS_CUDA_CONTIGUOUS_POINTWISE_H_
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <stdexcept>
++#include <string>
++
++#include "base/cast.h"
++#include "base/clamp.h"
++#include "base/div.h"
++#include "base/softplus.h"
++#include "base/tanh.h"
++#include "native/cuda/caster.cuh"
++
++namespace infini::ops {
++namespace cuda_pointwise {
++
++inline bool FloatType(DataType type) {
++  return type == DataType::kFloat32 || type == DataType::kBFloat16;
++}
++
++inline bool Overlap(const Tensor& a, const Tensor& b) {
++  if (!a.numel() || !b.numel() || !a.data() || !b.data()) return false;
++  const auto lhs = reinterpret_cast<std::uintptr_t>(a.data());
++  const auto rhs = reinterpret_cast<std::uintptr_t>(b.data());
++  return lhs <= rhs ? rhs - lhs < a.numel() * a.element_size()
++                    : lhs - rhs < b.numel() * b.element_size();
++}
++
++template <Device::Type Dev>
++bool Valid(const Tensor& input, const Tensor& out) {
++  return input.device().type() == Dev && input.device() == out.device() &&
++         input.shape() == out.shape() && FloatType(input.dtype()) &&
++         FloatType(out.dtype()) && input.IsContiguous() && out.IsContiguous() &&
++         !input.HasBroadcastDim() && !out.HasBroadcastDim() &&
++         (!Overlap(input, out) ||
++          (input.data() == out.data() && input.dtype() == out.dtype()));
++}
++
++template <Device::Type Dev, typename In, typename Out, typename Transform>
++__global__ void Apply(const In* input, Out* out, std::size_t size,
++                      Transform transform) {
++  const auto start = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++  const auto step = std::size_t(gridDim.x) * blockDim.x;
++  for (auto i = start; i < size; i += step) {
++    auto x = Caster<Dev>::template Cast<float>(input[i]);
++    out[i] = Caster<Dev>::template Cast<Out>(transform(x));
++  }
++}
++
++template <Device::Type Dev, typename In, typename Out, typename Transform>
++void LaunchTyped(const Tensor& input, Tensor& out, cudaStream_t stream,
++                 Transform transform) {
++  constexpr unsigned threads = 256;
++  const auto blocks =
++      std::min<std::size_t>((out.numel() - 1) / threads + 1, 65535);
++  Apply<Dev><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
++      static_cast<const In*>(input.data()), static_cast<Out*>(out.data()),
++      out.numel(), transform);
++  const auto status = cudaGetLastError();
++  if (status != cudaSuccess) {
++    throw std::runtime_error(
++        std::string("Contiguous pointwise launch failed: ") +
++        cudaGetErrorString(status));
++  }
++}
++
++template <Device::Type Dev, typename Transform>
++void Launch(const Tensor& input, Tensor& out, void* stream, Transform transform,
++            bool cast = false) {
++  if (!Valid<Dev>(input, out) || (!cast && input.dtype() != out.dtype())) {
++    throw std::invalid_argument(
++        "Expected compatible contiguous floating point tensors");
++  }
++  if (!out.numel()) return;
++  if (!input.data() || !out.data()) {
++    throw std::invalid_argument(
++        "Pointwise execution requires allocated storage");
++  }
++  using Bf16 = TypeMapType<Dev, DataType::kBFloat16>;
++  const auto s = static_cast<cudaStream_t>(stream);
++  if (input.dtype() == DataType::kFloat32) {
++    if (out.dtype() == DataType::kFloat32)
++      LaunchTyped<Dev, float, float>(input, out, s, transform);
++    else
++      LaunchTyped<Dev, float, Bf16>(input, out, s, transform);
++  } else if (out.dtype() == DataType::kFloat32) {
++    LaunchTyped<Dev, Bf16, float>(input, out, s, transform);
++  } else {
++    LaunchTyped<Dev, Bf16, Bf16>(input, out, s, transform);
++  }
++}
++
++struct Identity {
++  __device__ float operator()(float x) const { return x; }
++};
++
++template <typename T>
++struct Bounds {
++  const T* lo;
++  const T* hi;
++  float min;
++  float max;
++
++  template <Device::Type Dev>
++  __device__ float ApplyTo(float x) const {
++    return fminf(fmaxf(x, lo ? Caster<Dev>::template Cast<float>(*lo) : min),
++                 hi ? Caster<Dev>::template Cast<float>(*hi) : max);
++  }
++};
++
++template <Device::Type Dev, typename T>
++struct ClampValue : Bounds<T> {
++  __device__ float operator()(float x) const {
++    return this->template ApplyTo<Dev>(x);
++  }
++};
++
++struct SoftplusValue {
++  float beta;
++  float threshold;
++  __device__ float operator()(float x) const {
++    const float scaled = beta * x;
++    if (scaled > threshold) return x;
++    if (scaled <= 20.f) return log1pf(expf(scaled)) / beta;
++    return (scaled + log1pf(expf(-scaled))) / beta;
++  }
++};
++
++struct TanhValue {
++  __device__ float operator()(float x) const { return tanhf(x); }
++};
++
++struct DivideValue {
++  float divisor;
++  __device__ float operator()(float x) const { return x / divisor; }
++};
++
++}  // namespace cuda_pointwise
++
++template <Device::Type Dev>
++class ContiguousCast : public Cast {
++ public:
++  using Cast::Cast;
++  static bool supports(const Tensor input, const Tensor out) {
++    return input.dtype() != out.dtype() &&
++           cuda_pointwise::Valid<Dev>(input, out);
++  }
++
++  void operator()(const Tensor input, Tensor out) const override {
++    if (!supports(input, out)) {
++      throw std::invalid_argument("Expected a contiguous BF16/FP32 cast");
++    }
++    cuda_pointwise::Launch<Dev>(input, out, stream_, cuda_pointwise::Identity{},
++                                true);
++  }
++};
++
++template <Device::Type Dev>
++class ContiguousClamp : public Clamp {
++ public:
++  using Clamp::Clamp;
++  static bool supports(const Tensor input, std::optional<double> min,
++                       std::optional<double> max, const Tensor out) {
++    return (min || max) && SameType(input, out);
++  }
++
++  static bool supports(const Tensor input, const std::optional<Tensor>& min,
++                       const std::optional<Tensor>& max, const Tensor out) {
++    return (min || max) && SameType(input, out) && Scalar(min, out) &&
++           Scalar(max, out);
++  }
++
++  void operator()(const Tensor input, std::optional<double> min,
++                  std::optional<double> max, Tensor out) const override {
++    if (!supports(input, min, max, out)) {
++      throw std::invalid_argument("Unsupported scalar Clamp arguments");
++    }
++    constexpr auto inf = std::numeric_limits<float>::infinity();
++    cuda_pointwise::Launch<Dev>(
++        input, out, stream_,
++        cuda_pointwise::ClampValue<Dev, float>{
++            {nullptr, nullptr, static_cast<float>(min.value_or(-inf)),
++             static_cast<float>(max.value_or(inf))}});
++  }
++
++  void operator()(const Tensor input, const std::optional<Tensor> min,
++                  const std::optional<Tensor> max, Tensor out) const override {
++    if (!supports(input, min, max, out) ||
++        (out.numel() && ((min && !min->data()) || (max && !max->data())))) {
++      throw std::invalid_argument("Expected Clamp bounds to be device scalars");
++    }
++    if (input.dtype() == DataType::kFloat32) {
++      RunWithBounds<float>(input, min, max, out);
++    } else {
++      RunWithBounds<TypeMapType<Dev, DataType::kBFloat16>>(input, min, max,
++                                                           out);
++    }
++  }
++
++ private:
++  static bool SameType(const Tensor& input, const Tensor& out) {
++    return input.dtype() == out.dtype() &&
++           cuda_pointwise::Valid<Dev>(input, out);
++  }
++
++  static bool Scalar(const std::optional<Tensor>& bound, const Tensor& out) {
++    return !bound || (bound->numel() == 1 && bound->device() == out.device() &&
++                      bound->dtype() == out.dtype() &&
++                      !cuda_pointwise::Overlap(*bound, out));
++  }
++
++  template <typename T>
++  void RunWithBounds(const Tensor& input, const std::optional<Tensor>& min,
++                     const std::optional<Tensor>& max, Tensor& out) const {
++    constexpr auto inf = std::numeric_limits<float>::infinity();
++    cuda_pointwise::Launch<Dev>(
++        input, out, stream_,
++        cuda_pointwise::ClampValue<Dev, T>{
++            {min ? static_cast<const T*>(min->data()) : nullptr,
++             max ? static_cast<const T*>(max->data()) : nullptr, -inf, inf}});
++  }
++};
++
++template <Device::Type Dev>
++class ContiguousSoftplus : public Softplus {
++ public:
++  using Softplus::Softplus;
++  static bool supports(const Tensor input, double beta, double threshold,
++                       const Tensor out) {
++    const auto b = static_cast<float>(beta);
++    return b > 0.f && std::isfinite(b) && std::isfinite(threshold) &&
++           input.dtype() == out.dtype() &&
++           cuda_pointwise::Valid<Dev>(input, out);
++  }
++  void operator()(const Tensor input, double beta, double threshold,
++                  Tensor out) const override {
++    if (!supports(input, beta, threshold, out)) {
++      throw std::invalid_argument("Unsupported Softplus arguments");
++    }
++    cuda_pointwise::Launch<Dev>(
++        input, out, stream_,
++        cuda_pointwise::SoftplusValue{static_cast<float>(beta),
++                                      static_cast<float>(threshold)});
++  }
++};
++
++template <Device::Type Dev>
++class ContiguousTanh : public Tanh {
++ public:
++  using Tanh::Tanh;
++  static bool supports(const Tensor input, const Tensor out) {
++    return input.dtype() == out.dtype() &&
++           cuda_pointwise::Valid<Dev>(input, out);
++  }
++  void operator()(const Tensor input, Tensor out) const override {
++    cuda_pointwise::Launch<Dev>(input, out, stream_,
++                                cuda_pointwise::TanhValue{});
++  }
++};
++
++template <Device::Type Dev>
++class ContiguousScalarDiv : public Div {
++ public:
++  using Div::Div;
++
++  static bool supports(const Tensor input, double, const Tensor out) {
++    return input.dtype() == out.dtype() &&
++           cuda_pointwise::Valid<Dev>(input, out);
++  }
++  static bool supports(const Tensor input, double scalar,
++                       const std::optional<std::string>& rounding,
++                       const Tensor out) {
++    return !rounding && supports(input, scalar, out);
++  }
++  static bool supports(const Tensor, const Tensor, const Tensor) {
++    return false;
++  }
++  static bool supports(const Tensor, const Tensor,
++                       const std::optional<std::string>&, const Tensor) {
++    return false;
++  }
++  static bool supports(Tensor, const Tensor) { return false; }
++  static bool supports(Tensor, const Tensor,
++                       const std::optional<std::string>&) {
++    return false;
++  }
++
++  void operator()(const Tensor input, double divisor,
++                  Tensor out) const override {
++    cuda_pointwise::Launch<Dev>(
++        input, out, stream_,
++        cuda_pointwise::DivideValue{static_cast<float>(divisor)});
++  }
++  void operator()(const Tensor input, double divisor,
++                  const std::optional<std::string> rounding,
++                  Tensor out) const override {
++    if (rounding)
++      throw std::invalid_argument("Scalar Div has no rounding mode");
++    (*this)(input, divisor, out);
++  }
++
++  void operator()(const Tensor, const Tensor, Tensor) const override {
++    Reject();
++  }
++  void operator()(const Tensor, const Tensor, const std::optional<std::string>,
++                  Tensor) const override {
++    Reject();
++  }
++  void operator()(Tensor, const Tensor) const override { Reject(); }
++  void operator()(Tensor, const Tensor,
++                  const std::optional<std::string>) const override {
++    Reject();
++  }
++
++ private:
++  [[noreturn]] static void Reject() {
++    throw std::invalid_argument(
++        "This Div implementation requires a scalar divisor");
++  }
++};
++
++}  // namespace infini::ops
++#endif

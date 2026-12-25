@@ -1,0 +1,44 @@
+{
+  "model_type": "gemma4",
+  "device": "metax",
+  "hardware": "C550",
+  "required": {
+    "google/gemma-4-E2B-it": [
+      "text",
+      "image_text",
+      "audio_text"
+    ],
+    "google/gemma-4-E4B-it": [
+      "text",
+      "image_text",
+      "audio_text"
+    ],
+    "google/gemma-4-31B-it": [
+      "text",
+      "image_text"
+    ]
+  },
+  "optional": {
+    "google/gemma-4-26B-A4B-it": [
+      "text",
+      "image_text"
+    ]
+  },
+  "reference": {
+    "text_prompts_per_model_min": 20,
+    "generation": "greedy"
+  },
+  "performance": {
+    "text_input_tokens": 2048,
+    "text_output_tokens": 128,
+    "warmup_runs": 1,
+    "measured_runs": 3,
+    "aggregate": "median",
+    "metric": "generated_tokens_per_second",
+    "also_record": [
+      "ttft",
+      "prefill",
+      "peak_memory"
+    ]
+  }
+}

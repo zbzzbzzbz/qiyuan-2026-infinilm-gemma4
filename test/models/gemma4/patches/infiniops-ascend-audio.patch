@@ -1,0 +1,508 @@
+diff --git a/src/native/ascend/ops/conv1d/kernel.h b/src/native/ascend/ops/conv1d/kernel.h
+new file mode 100644
+index 0000000..52093b1
+--- /dev/null
++++ b/src/native/ascend/ops/conv1d/kernel.h
+@@ -0,0 +1,17 @@
++#ifndef INFINI_OPS_ASCEND_CONV1D_KERNEL_H_
++#define INFINI_OPS_ASCEND_CONV1D_KERNEL_H_
++
++#include "base/conv1d.h"
++#include "native/ascend/ops/convolution/kernel.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Conv1d, Device::Type::kAscend>
++    : public AscendConvolution<Conv1d, 1> {
++ public:
++  using AscendConvolution<Conv1d, 1>::AscendConvolution;
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/conv2d/kernel.h b/src/native/ascend/ops/conv2d/kernel.h
+new file mode 100644
+index 0000000..f91eff6
+--- /dev/null
++++ b/src/native/ascend/ops/conv2d/kernel.h
+@@ -0,0 +1,17 @@
++#ifndef INFINI_OPS_ASCEND_CONV2D_KERNEL_H_
++#define INFINI_OPS_ASCEND_CONV2D_KERNEL_H_
++
++#include "base/conv2d.h"
++#include "native/ascend/ops/convolution/kernel.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Conv2d, Device::Type::kAscend>
++    : public AscendConvolution<Conv2d, 2> {
++ public:
++  using AscendConvolution<Conv2d, 2>::AscendConvolution;
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/convolution/kernel.h b/src/native/ascend/ops/convolution/kernel.h
+new file mode 100644
+index 0000000..1f18990
+--- /dev/null
++++ b/src/native/ascend/ops/convolution/kernel.h
+@@ -0,0 +1,119 @@
++#ifndef INFINI_OPS_ASCEND_CONVOLUTION_KERNEL_H_
++#define INFINI_OPS_ASCEND_CONVOLUTION_KERNEL_H_
++
++#include "aclnnop/aclnn_convolution.h"
++#include "common/op_utils/conv.h"
++#include "native/ascend/ops/parameter_descriptors.h"
++
++namespace infini::ops {
++
++template <typename Key, size_t Spatial>
++class AscendConvolution : public Key {
++ public:
++  using Key::Key;
++  using Key::operator();
++  using Parameters = std::vector<int64_t>;
++
++  static bool supports(const Tensor input, const Tensor weight,
++                       const std::optional<Tensor>& bias, const Parameters& stride,
++                       const Parameters& padding, const Parameters& dilation,
++                       int64_t groups, const Tensor out) {
++    if (input.ndim() != Spatial + 2 || weight.ndim() != input.ndim() ||
++        out.ndim() != input.ndim() || input.device().type() != Device::Type::kAscend ||
++        input.device() != weight.device() || input.device() != out.device() ||
++        !ascend::IsFloating(input.dtype()) || input.dtype() != weight.dtype() ||
++        input.dtype() != out.dtype() || !input.IsContiguous() ||
++        !weight.IsContiguous() || !out.IsContiguous() || !input.numel() ||
++        !weight.numel() || !out.numel() ||
++        (out.data() && (out.data() == input.data() || out.data() == weight.data())) ||
++        stride.size() != Spatial || padding.size() != Spatial ||
++        dilation.size() != Spatial || groups <= 0) {
++      return false;
++    }
++    const auto group_count = static_cast<size_t>(groups);
++    if (input.size(1) % group_count || weight.size(0) % group_count ||
++        weight.size(1) != input.size(1) / group_count ||
++        out.size(0) != input.size(0) || out.size(1) != weight.size(0) ||
++        (bias && (bias->device() != input.device() || bias->dtype() != input.dtype() ||
++                  bias->ndim() != 1 || bias->size(0) != weight.size(0)))) {
++      return false;
++    }
++    for (size_t i = 0; i < Spatial; ++i) {
++      if (stride[i] <= 0 || dilation[i] <= 0 || padding[i] < 0) return false;
++      const auto input_width = static_cast<int64_t>(input.size(i + 2));
++      const auto filter_width = static_cast<int64_t>(weight.size(i + 2));
++      const auto width = input_width + 2 * padding[i] - dilation[i] * (filter_width - 1) - 1;
++      if (width < 0 || out.size(i + 2) != static_cast<size_t>(width / stride[i] + 1)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  static bool supports(const Tensor input, const Tensor weight,
++                       const std::optional<Tensor>& bias, const Parameters& stride,
++                       const std::string& padding, const Parameters& dilation,
++                       int64_t groups, const Tensor out) {
++    if (weight.ndim() != Spatial + 2 || stride.size() != Spatial ||
++        dilation.size() != Spatial || (padding != "valid" && padding != "same")) {
++      return false;
++    }
++    Parameters resolved(Spatial, 0);
++    if (padding == "same") {
++      for (size_t i = 0; i < Spatial; ++i) {
++        if (stride[i] != 1 || dilation[i] <= 0 || weight.size(i + 2) == 0) {
++          return false;
++        }
++        const auto total = dilation[i] * static_cast<int64_t>(weight.size(i + 2) - 1);
++        if (total % 2) return false;
++        resolved[i] = total / 2;
++      }
++    }
++    return supports(input, weight, bias, stride, resolved, dilation, groups, out);
++  }
++
++  void operator()(const Tensor input, const Tensor weight, std::optional<Tensor> bias,
++                  const Parameters stride, const Parameters padding,
++                  const Parameters dilation, int64_t groups, Tensor out) const override {
++    if (!supports(input, weight, bias, stride, padding, dilation, groups, out)) {
++      throw std::invalid_argument("Unsupported Ascend convolution shape or parameters");
++    }
++    auto x = Describe(input);
++    auto w = Describe(weight);
++    auto b = ascend::OptionalDescriptor(bias);
++    auto y = Describe(out);
++    auto stride_descriptor = ascend::MakeIntArray(stride);
++    auto padding_descriptor = ascend::MakeIntArray(padding);
++    auto dilation_descriptor = ascend::MakeIntArray(dilation);
++    auto output_padding = ascend::MakeIntArray(Parameters(Spatial, 0));
++    uint64_t bytes = 0;
++    aclOpExecutor* executor = nullptr;
++    constexpr int8_t keep_dtype = 0;
++    ascend::CheckUnaryStatus(
++        aclnnConvolutionGetWorkspaceSize(x.get(), w.get(), b.get(), stride_descriptor.get(),
++                                         padding_descriptor.get(), dilation_descriptor.get(),
++                                         false, output_padding.get(), groups, y.get(),
++                                         keep_dtype, &bytes, &executor),
++        "aclnnConvolutionGetWorkspaceSize");
++    const auto stream = static_cast<aclrtStream>(this->stream_);
++    ascend::CheckUnaryStatus(
++        aclnnConvolution(ascend::UnaryWorkspace(stream, bytes), bytes, executor, stream),
++        "aclnnConvolution");
++  }
++
++ private:
++  static ascend::AclTensorOwner Describe(const Tensor& tensor) {
++    const std::vector<int64_t> shape(tensor.shape().begin(), tensor.shape().end());
++    const std::vector<int64_t> strides(tensor.strides().begin(), tensor.strides().end());
++    constexpr auto format = Spatial == 1 ? ACL_FORMAT_NCL : ACL_FORMAT_NCHW;
++    auto* descriptor = aclCreateTensor(shape.data(), shape.size(),
++                                       ascend::ToAclDtype(tensor.dtype()),
++                                       strides.data(), 0, format, shape.data(),
++                                       shape.size(), const_cast<void*>(tensor.data()));
++    if (!descriptor) throw std::runtime_error("aclCreateTensor failed for Ascend convolution");
++    return ascend::OwnAclTensor(descriptor);
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/div/scalar.h b/src/native/ascend/ops/div/scalar.h
+new file mode 100644
+index 0000000..1e55120
+--- /dev/null
++++ b/src/native/ascend/ops/div/scalar.h
+@@ -0,0 +1,68 @@
++#ifndef INFINI_OPS_ASCEND_DIV_SCALAR_H_
++#define INFINI_OPS_ASCEND_DIV_SCALAR_H_
++
++#include "aclnnop/aclnn_div.h"
++#include "base/div.h"
++#include "native/ascend/ops/parameter_descriptors.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Div, Device::Type::kAscend> : public Div {
++ public:
++  using Div::Div;
++
++  static bool supports(const Tensor input, double, const Tensor out) {
++    return ascend::SupportsUnary(input, out);
++  }
++
++  static bool supports(const Tensor input, double value,
++                       const std::optional<std::string>& rounding,
++                       const Tensor out) {
++    return !rounding && supports(input, value, out);
++  }
++
++  static bool supports(Tensor, const Tensor) { return false; }
++  static bool supports(Tensor, const Tensor, const std::optional<std::string>&) {
++    return false;
++  }
++  static bool supports(const Tensor, const Tensor, const Tensor) { return false; }
++  static bool supports(const Tensor, const Tensor, const std::optional<std::string>&,
++                       const Tensor) { return false; }
++
++  void operator()(const Tensor input, double value, Tensor out) const override {
++    if (!supports(input, value, out)) {
++      throw std::invalid_argument("Unsupported Ascend scalar Div inputs");
++    }
++    auto divisor = ascend::MakeScalar(value);
++    ascend::RunFloatingUnary(
++        input, out, static_cast<aclrtStream>(stream_),
++        [&](const aclTensor* x, aclTensor* y, uint64_t* bytes,
++            aclOpExecutor** executor) {
++          return aclnnDivsGetWorkspaceSize(x, divisor.get(), y, bytes, executor);
++        },
++        aclnnDivs, "aclnnDivsGetWorkspaceSize", "aclnnDivs");
++  }
++
++  void operator()(const Tensor input, double value,
++                  const std::optional<std::string> rounding, Tensor out) const override {
++    if (rounding) Reject();
++    (*this)(input, value, out);
++  }
++
++  void operator()(Tensor, const Tensor) const override { Reject(); }
++  void operator()(Tensor, const Tensor, const std::optional<std::string>) const override {
++    Reject();
++  }
++  void operator()(const Tensor, const Tensor, Tensor) const override { Reject(); }
++  void operator()(const Tensor, const Tensor, const std::optional<std::string>,
++                  Tensor) const override { Reject(); }
++
++ private:
++  [[noreturn]] static void Reject() {
++    throw std::invalid_argument("Ascend Div requires a scalar divisor and no rounding mode");
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/layer_norm/kernel.h b/src/native/ascend/ops/layer_norm/kernel.h
+new file mode 100644
+index 0000000..323031e
+--- /dev/null
++++ b/src/native/ascend/ops/layer_norm/kernel.h
+@@ -0,0 +1,51 @@
++#ifndef INFINI_OPS_ASCEND_LAYER_NORM_KERNEL_H_
++#define INFINI_OPS_ASCEND_LAYER_NORM_KERNEL_H_
++
++#include <cmath>
++
++#include "aclnnop/aclnn_layer_norm.h"
++#include "base/layer_norm.h"
++#include "native/ascend/ops/parameter_descriptors.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<LayerNorm, Device::Type::kAscend> : public LayerNorm {
++ public:
++  using LayerNorm::LayerNorm;
++
++  static bool supports(const Tensor input, const Tensor weight,
++                       const std::optional<Tensor>& bias, float eps,
++                       const Tensor out) {
++    return ascend::SupportsUnary(input, out) && weight.ndim() == 1 &&
++           weight.size(0) == input.size(-1) && weight.size(0) > 0 &&
++           weight.device() == input.device() &&
++           (weight.dtype() == input.dtype() || weight.dtype() == DataType::kFloat32) &&
++           (!bias || (bias->device() == weight.device() &&
++                      bias->dtype() == weight.dtype() && bias->shape() == weight.shape())) &&
++           std::isfinite(eps) && eps >= 0.f;
++  }
++
++  void operator()(const Tensor input, const Tensor weight,
++                  const std::optional<Tensor> bias, float eps,
++                  Tensor out) const override {
++    if (!supports(input, weight, bias, eps, out)) {
++      throw std::invalid_argument("Unsupported Ascend LayerNorm inputs");
++    }
++    auto dimensions = ascend::MakeIntArray({static_cast<int64_t>(weight.size(0))});
++    auto gamma = ascend::MakeUnaryDescriptor(weight);
++    auto beta = ascend::OptionalDescriptor(bias);
++    ascend::RunFloatingUnary(
++        input, out, static_cast<aclrtStream>(stream_),
++        [&](const aclTensor* x, aclTensor* y, uint64_t* bytes,
++            aclOpExecutor** executor) {
++          return aclnnLayerNormGetWorkspaceSize(x, dimensions.get(), gamma.get(),
++                                                beta.get(), eps, y, nullptr,
++                                                nullptr, bytes, executor);
++        },
++        aclnnLayerNorm, "aclnnLayerNormGetWorkspaceSize", "aclnnLayerNorm");
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/parameter_descriptors.h b/src/native/ascend/ops/parameter_descriptors.h
+new file mode 100644
+index 0000000..df10a66
+--- /dev/null
++++ b/src/native/ascend/ops/parameter_descriptors.h
+@@ -0,0 +1,49 @@
++#ifndef INFINI_OPS_ASCEND_PARAMETER_DESCRIPTORS_H_
++#define INFINI_OPS_ASCEND_PARAMETER_DESCRIPTORS_H_
++
++#include <memory>
++#include <optional>
++#include <stdexcept>
++#include <vector>
++
++#include "aclnn/aclnn_base.h"
++#include "native/ascend/ops/floating_unary.h"
++
++namespace infini::ops::ascend {
++
++using IntArrayOwner = std::unique_ptr<aclIntArray, decltype(&aclDestroyIntArray)>;
++using ScalarOwner = std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)>;
++
++inline IntArrayOwner MakeIntArray(const std::vector<int64_t>& values) {
++  IntArrayOwner result{aclCreateIntArray(values.data(), values.size()),
++                       &aclDestroyIntArray};
++  if (!result) throw std::runtime_error("aclCreateIntArray failed");
++  return result;
++}
++
++inline ScalarOwner MakeScalar(double value) {
++  ScalarOwner result{aclCreateScalar(&value, ACL_DOUBLE), &aclDestroyScalar};
++  if (!result) throw std::runtime_error("aclCreateScalar failed");
++  return result;
++}
++
++inline AclTensorOwner OptionalDescriptor(const std::optional<Tensor>& value) {
++  if (!value) return {nullptr, &aclDestroyTensor};
++  return MakeUnaryDescriptor(*value);
++}
++
++inline bool IsFloating(DataType dtype) {
++  return dtype == DataType::kFloat16 || dtype == DataType::kBFloat16 ||
++         dtype == DataType::kFloat32;
++}
++
++inline bool SupportsUnary(const Tensor& input, const Tensor& out) {
++  return input.device().type() == Device::Type::kAscend &&
++         input.device() == out.device() && input.ndim() > 0 &&
++         input.ndim() <= 8 && input.shape() == out.shape() &&
++         input.dtype() == out.dtype() && IsFloating(input.dtype()) &&
++         !out.HasBroadcastDim();
++}
++
++}  // namespace infini::ops::ascend
++#endif
+diff --git a/src/native/ascend/ops/relu/kernel.h b/src/native/ascend/ops/relu/kernel.h
+new file mode 100644
+index 0000000..1bfab7e
+--- /dev/null
++++ b/src/native/ascend/ops/relu/kernel.h
+@@ -0,0 +1,28 @@
++#ifndef INFINI_OPS_ASCEND_RELU_KERNEL_H_
++#define INFINI_OPS_ASCEND_RELU_KERNEL_H_
++
++#include "aclnnop/aclnn_relu.h"
++#include "base/relu.h"
++#include "native/ascend/ops/parameter_descriptors.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Relu, Device::Type::kAscend> : public Relu {
++ public:
++  using Relu::Relu;
++
++  static bool supports(const Tensor input, const Tensor out) {
++    return ascend::SupportsUnary(input, out);
++  }
++
++  void operator()(const Tensor input, Tensor out) const override {
++    ascend::ValidateFloatingUnary(input, out, "Relu");
++    ascend::RunFloatingUnary(input, out, static_cast<aclrtStream>(stream_),
++                              aclnnReluGetWorkspaceSize, aclnnRelu,
++                              "aclnnReluGetWorkspaceSize", "aclnnRelu");
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/sigmoid/kernel.h b/src/native/ascend/ops/sigmoid/kernel.h
+new file mode 100644
+index 0000000..30e4946
+--- /dev/null
++++ b/src/native/ascend/ops/sigmoid/kernel.h
+@@ -0,0 +1,28 @@
++#ifndef INFINI_OPS_ASCEND_SIGMOID_KERNEL_H_
++#define INFINI_OPS_ASCEND_SIGMOID_KERNEL_H_
++
++#include "aclnnop/aclnn_sigmoid.h"
++#include "base/sigmoid.h"
++#include "native/ascend/ops/parameter_descriptors.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Sigmoid, Device::Type::kAscend> : public Sigmoid {
++ public:
++  using Sigmoid::Sigmoid;
++
++  static bool supports(const Tensor input, const Tensor out) {
++    return ascend::SupportsUnary(input, out);
++  }
++
++  void operator()(const Tensor input, Tensor out) const override {
++    ascend::ValidateFloatingUnary(input, out, "Sigmoid");
++    ascend::RunFloatingUnary(input, out, static_cast<aclrtStream>(stream_),
++                              aclnnSigmoidGetWorkspaceSize, aclnnSigmoid,
++                              "aclnnSigmoidGetWorkspaceSize", "aclnnSigmoid");
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/silu/kernel.h b/src/native/ascend/ops/silu/kernel.h
+new file mode 100644
+index 0000000..ebe1e39
+--- /dev/null
++++ b/src/native/ascend/ops/silu/kernel.h
+@@ -0,0 +1,28 @@
++#ifndef INFINI_OPS_ASCEND_SILU_KERNEL_H_
++#define INFINI_OPS_ASCEND_SILU_KERNEL_H_
++
++#include "aclnnop/aclnn_silu.h"
++#include "base/silu.h"
++#include "native/ascend/ops/parameter_descriptors.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Silu, Device::Type::kAscend> : public Silu {
++ public:
++  using Silu::Silu;
++
++  static bool supports(const Tensor input, const Tensor out) {
++    return ascend::SupportsUnary(input, out);
++  }
++
++  void operator()(const Tensor input, Tensor out) const override {
++    ascend::ValidateFloatingUnary(input, out, "Silu");
++    ascend::RunFloatingUnary(input, out, static_cast<aclrtStream>(stream_),
++                              aclnnSiluGetWorkspaceSize, aclnnSilu,
++                              "aclnnSiluGetWorkspaceSize", "aclnnSilu");
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/softplus/kernel.h b/src/native/ascend/ops/softplus/kernel.h
+new file mode 100644
+index 0000000..b4cfb2d
+--- /dev/null
++++ b/src/native/ascend/ops/softplus/kernel.h
+@@ -0,0 +1,43 @@
++#ifndef INFINI_OPS_ASCEND_SOFTPLUS_KERNEL_H_
++#define INFINI_OPS_ASCEND_SOFTPLUS_KERNEL_H_
++
++#include <cmath>
++
++#include "aclnnop/aclnn_softplus.h"
++#include "base/softplus.h"
++#include "native/ascend/ops/parameter_descriptors.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Softplus, Device::Type::kAscend> : public Softplus {
++ public:
++  using Softplus::Softplus;
++
++  static bool supports(const Tensor input, double beta, double threshold,
++                       const Tensor out) {
++    return beta > 0 && std::isfinite(beta) && std::isfinite(threshold) &&
++           ascend::SupportsUnary(input, out);
++  }
++
++  void operator()(const Tensor input, double beta, double threshold,
++                  Tensor out) const override {
++    if (!supports(input, beta, threshold, out)) {
++      throw std::invalid_argument("Unsupported Ascend Softplus inputs");
++    }
++    auto beta_descriptor = ascend::MakeScalar(beta);
++    auto threshold_descriptor = ascend::MakeScalar(threshold);
++    ascend::RunFloatingUnary(
++        input, out, static_cast<aclrtStream>(stream_),
++        [&](const aclTensor* x, aclTensor* y, uint64_t* bytes,
++            aclOpExecutor** executor) {
++          return aclnnSoftplusGetWorkspaceSize(x, beta_descriptor.get(),
++                                               threshold_descriptor.get(), y,
++                                               bytes, executor);
++        },
++        aclnnSoftplus, "aclnnSoftplusGetWorkspaceSize", "aclnnSoftplus");
++  }
++};
++
++}  // namespace infini::ops
++#endif

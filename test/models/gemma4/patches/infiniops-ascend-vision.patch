@@ -1,0 +1,196 @@
+diff --git a/src/native/ascend/ops/clamp/kernel.h b/src/native/ascend/ops/clamp/kernel.h
+new file mode 100644
+index 0000000..9b38231
+--- /dev/null
++++ b/src/native/ascend/ops/clamp/kernel.h
+@@ -0,0 +1,98 @@
++#ifndef INFINI_OPS_ASCEND_CLAMP_KERNEL_H_
++#define INFINI_OPS_ASCEND_CLAMP_KERNEL_H_
++
++#include <memory>
++
++#include "aclnnop/aclnn_clamp.h"
++#include "base/clamp.h"
++#include "native/ascend/ops/floating_unary.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Clamp, Device::Type::kAscend> : public Clamp {
++ public:
++  using Clamp::Clamp;
++
++  static bool supports(const Tensor input, std::optional<double> lo,
++                       std::optional<double> hi, const Tensor out) {
++    return (lo || hi) && Compatible(input, out);
++  }
++
++  static bool supports(const Tensor input, const std::optional<Tensor>& lo,
++                       const std::optional<Tensor>& hi, const Tensor out) {
++    return (lo || hi) && Compatible(input, out) && DeviceScalar(lo, input) &&
++           DeviceScalar(hi, input);
++  }
++
++  void operator()(const Tensor input, const std::optional<double> lo,
++                  const std::optional<double> hi, Tensor out) const override {
++    if (!supports(input, lo, hi, out)) {
++      throw std::invalid_argument("Unsupported Ascend Clamp input or bounds");
++    }
++    auto lower = ScalarDescriptor(lo);
++    auto upper = ScalarDescriptor(hi);
++    ascend::RunFloatingUnary(
++        input, out, static_cast<aclrtStream>(stream_),
++        [&](const aclTensor* x, aclTensor* y, uint64_t* bytes,
++            aclOpExecutor** executor) {
++          return aclnnClampGetWorkspaceSize(x, lower.get(), upper.get(), y,
++                                            bytes, executor);
++        },
++        aclnnClamp, "aclnnClampGetWorkspaceSize", "aclnnClamp");
++  }
++
++  void operator()(const Tensor input, const std::optional<Tensor> lo,
++                  const std::optional<Tensor> hi, Tensor out) const override {
++    if (!supports(input, lo, hi, out)) {
++      throw std::invalid_argument("Ascend Clamp expects same-device tensor scalars");
++    }
++    auto lower = BoundDescriptor(lo);
++    auto upper = BoundDescriptor(hi);
++    ascend::RunFloatingUnary(
++        input, out, static_cast<aclrtStream>(stream_),
++        [&](const aclTensor* x, aclTensor* y, uint64_t* bytes,
++            aclOpExecutor** executor) {
++          return aclnnClampTensorGetWorkspaceSize(x, lower.get(), upper.get(), y,
++                                                  bytes, executor);
++        },
++        aclnnClampTensor, "aclnnClampTensorGetWorkspaceSize", "aclnnClampTensor");
++  }
++
++ private:
++  static bool Compatible(const Tensor& x, const Tensor& y) {
++    return x.device().type() == Device::Type::kAscend && x.device() == y.device() &&
++           x.ndim() >= 1 && x.ndim() <= 8 && x.shape() == y.shape() &&
++           x.dtype() == y.dtype() && !y.HasBroadcastDim() &&
++           (x.dtype() == DataType::kBFloat16 || x.dtype() == DataType::kFloat16 ||
++            x.dtype() == DataType::kFloat32);
++  }
++
++  static bool DeviceScalar(const std::optional<Tensor>& bound, const Tensor& x) {
++    return !bound || (bound->numel() == 1 && bound->ndim() <= x.ndim() &&
++                      bound->device() == x.device() && bound->dtype() == x.dtype());
++  }
++
++  static ascend::AclTensorOwner BoundDescriptor(const std::optional<Tensor>& bound) {
++    if (!bound) return {nullptr, &aclDestroyTensor};
++    // Gemma checkpoint bounds have rank zero. ACLNN accepts a rank-one view.
++    if (bound->ndim() == 0) {
++      return ascend::MakeUnaryDescriptor(
++          Tensor{const_cast<void*>(bound->data()), {1}, bound->dtype(), bound->device()});
++    }
++    return ascend::MakeUnaryDescriptor(*bound);
++  }
++
++  using AclScalarOwner = std::unique_ptr<aclScalar, decltype(&aclDestroyScalar)>;
++
++  static AclScalarOwner ScalarDescriptor(const std::optional<double>& bound) {
++    if (!bound) return {nullptr, &aclDestroyScalar};
++    double value = *bound;
++    AclScalarOwner scalar{aclCreateScalar(&value, ACL_DOUBLE), &aclDestroyScalar};
++    if (!scalar) throw std::runtime_error("aclCreateScalar failed for Ascend Clamp");
++    return scalar;
++  }
++};
++
++}  // namespace infini::ops
++#endif
+diff --git a/src/native/ascend/ops/gemm/kernel.h b/src/native/ascend/ops/gemm/kernel.h
+index 4cc19a5..79302d9 100644
+--- a/src/native/ascend/ops/gemm/kernel.h
++++ b/src/native/ascend/ops/gemm/kernel.h
+@@ -1,6 +1,10 @@
+ #ifndef INFINI_OPS_ASCEND_GEMM_KERNEL_H_
+ #define INFINI_OPS_ASCEND_GEMM_KERNEL_H_
+ 
++#include <stdexcept>
++#include <string>
++#include <tuple>
++
+ #include "acl/acl.h"
+ #include "aclnn/aclnn_base.h"
+ #include "aclnnop/aclnn_addmm.h"
+@@ -15,11 +19,25 @@ namespace infini::ops {
+ template <>
+ class Operator<Gemm, Device::Type::kAscend> : public Gemm {
+  public:
++  template <typename... Tail>
++  static bool supports(const Config& config, const Tensor a, const Tensor b,
++                       const Tail&... tail) {
++    static_assert(sizeof...(Tail) == 1 || sizeof...(Tail) == 6);
++    const auto& y = std::get<sizeof...(Tail) - 1>(std::tie(tail...));
++    if (!GemmConfig::SupportsMetadata(config, a, b, y)) return false;
++    if (GemmConfig::PrecisionFrom(config) != GemmConfig::Fp32Precision::FullFp32) {
++      return true;
++    }
++    return (y.ndim() == 2 || y.ndim() == 3) && a.ndim() == y.ndim() &&
++           b.ndim() == y.ndim() && a.device() == b.device() && a.device() == y.device() &&
++           (y.ndim() != 3 || (a.size(0) == y.size(0) && b.size(0) == y.size(0)));
++  }
++
+   Operator(const Tensor a, const Tensor b, const std::optional<Tensor> c,
+            std::optional<float> alpha, std::optional<float> beta,
+            std::optional<int> trans_a, std::optional<int> trans_b, Tensor y)
+       : Gemm(a, b, c, alpha, beta, trans_a, trans_b, y),
+-        batched_{batch_count_ > 1},
++        batched_{batch_count_ > 1 || (a.ndim() == 3 && b.ndim() == 3 && y.ndim() == 3)},
+         alpha_val_{alpha.value_or(1.0f)},
+         beta_val_{0.0f},
+         self_cache_(y),
+@@ -68,16 +86,20 @@ class Operator<Gemm, Device::Type::kAscend> : public Gemm {
+     auto t_a = a_cache_.get(const_cast<void*>(a.data()));
+     auto t_b = b_cache_.get(const_cast<void*>(b.data()));
+     auto t_out = out_cache_.get(y.data());
++    // CANN's KEEP_DTYPE mode preserves FP32 for the FullFp32 provider contract.
++    constexpr int8_t keep_dtype = 0;
+ 
+     if (!executor_) {
+       if (batched_) {
+-        aclnnBaddbmmGetWorkspaceSize(t_self, t_a, t_b, beta_scalar_,
+-                                     alpha_scalar_, t_out, 0, &ws_size_,
+-                                     &executor_);
++        CheckStatus(aclnnBaddbmmGetWorkspaceSize(t_self, t_a, t_b, beta_scalar_,
++                                                 alpha_scalar_, t_out, keep_dtype,
++                                                 &ws_size_, &executor_),
++                    "aclnnBaddbmmGetWorkspaceSize");
+       } else {
+-        aclnnAddmmGetWorkspaceSize(t_self, t_a, t_b, beta_scalar_,
+-                                   alpha_scalar_, t_out, 0, &ws_size_,
+-                                   &executor_);
++        CheckStatus(aclnnAddmmGetWorkspaceSize(t_self, t_a, t_b, beta_scalar_,
++                                               alpha_scalar_, t_out, keep_dtype,
++                                               &ws_size_, &executor_),
++                    "aclnnAddmmGetWorkspaceSize");
+       }
+       aclSetAclOpExecutorRepeatable(executor_);
+     } else {
+@@ -90,13 +112,20 @@ class Operator<Gemm, Device::Type::kAscend> : public Gemm {
+     auto& arena = ascend::GetWorkspacePool().Ensure(stream, ws_size_);
+ 
+     if (batched_) {
+-      aclnnBaddbmm(arena.buf, ws_size_, executor_, stream);
++      CheckStatus(aclnnBaddbmm(arena.buf, ws_size_, executor_, stream), "aclnnBaddbmm");
+     } else {
+-      aclnnAddmm(arena.buf, ws_size_, executor_, stream);
++      CheckStatus(aclnnAddmm(arena.buf, ws_size_, executor_, stream), "aclnnAddmm");
+     }
+   }
+ 
+  private:
++  static void CheckStatus(int64_t status, const char* api) {
++    if (status != ACL_SUCCESS) {
++      throw std::runtime_error(std::string(api) + " failed with ACL status " +
++                               std::to_string(status));
++    }
++  }
++
+   bool batched_;
+ 
+   float alpha_val_;

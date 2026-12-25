@@ -1,0 +1,42 @@
+# Xmake cache
+.xmake/
+build/
+python/infinilm/lib/*.so
+
+# MacOS Cache
+.DS_Store
+
+# Vscode
+.vscode/
+
+*.sh
+model_weight/
+
+# Python
+__pycache__/
+*.egg-info/
+
+# Log
+*.log
+
+# Cache
+.cache/
+
+# JSON
+*.json
+
+#GGUF
+*.gguf
+
+# txt
+*.txt
+
+*.http
+
+*.nsys-rep
+
+/.venv/
+/runs/
+/weights/
+*.safetensors
+!/test/models/gemma4/acceptance.json

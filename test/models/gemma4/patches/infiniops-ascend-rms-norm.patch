@@ -1,0 +1,56 @@
+--- a/src/native/ascend/ops/rms_norm/kernel.h
++++ b/src/native/ascend/ops/rms_norm/kernel.h
+@@ -2,6 +2,8 @@
+ #define INFINI_OPS_ASCEND_RMS_NORM_KERNEL_H_
+ 
+ #include <cstdint>
++#include <stdexcept>
++#include <string>
+ #include <vector>
+ 
+ #include "acl/acl.h"
+@@ -66,7 +68,9 @@
+                                                   ACL_FLOAT, weight_fp32_data_);
+     }
+ 
+-    rstd_shape_.assign(input.shape().begin(), input.shape().end() - 1);
++    // ACLNN keeps the normalized dimension in the reciprocal RMS output.
++    rstd_shape_ = input_shape;
++    rstd_shape_.back() = 1;
+     rstd_strides_.resize(rstd_shape_.size());
+     int64_t rstd_stride = 1;
+     for (int64_t axis = static_cast<int64_t>(rstd_shape_.size()) - 1; axis >= 0;
+@@ -100,7 +104,7 @@
+         rstd_strides_.data(), 0, ACL_FORMAT_ND, rstd_shape_.data(),
+         static_cast<int64_t>(rstd_shape_.size()), nullptr);
+     assert(rstd_tensor_ != nullptr && "`RmsNorm` rstd tensor creation failed.");
+-    ascend::CheckAcl(
++    CheckExecutionStatus(
+         aclnnRmsNormGetWorkspaceSize(t_in, t_weight, eps, t_out, rstd_tensor_,
+                                      &ws_size_, &executor_),
+         "RmsNorm workspace query");
+@@ -183,8 +187,8 @@
+                      "RmsNorm output address");
+     ascend::CheckAcl(AclSetTensorAddr(executor_, 3, rstd_tensor_, rstd_data),
+                      "RmsNorm rstd output address");
+-    ascend::CheckAcl(aclnnRmsNorm(arena.buf, ws_size_, executor_, stream),
+-                     "RmsNorm execution");
++    CheckExecutionStatus(aclnnRmsNorm(arena.buf, ws_size_, executor_, stream),
++                         "RmsNorm execution");
+ 
+     if (needs_out_staging_) {
+       CopyTensor(strided_out_cache_.get(out.data()), t_out, stream);
+@@ -192,6 +196,13 @@
+   }
+ 
+  private:
++  static void CheckExecutionStatus(int64_t status, const char* operation) {
++    if (status != ACL_SUCCESS) {
++      throw std::runtime_error(std::string(operation) + " failed with ACL status " +
++                               std::to_string(status));
++    }
++  }
++
+   void CopyTensor(aclTensor* dst, const aclTensor* src,
+                   aclrtStream stream) const {
+     // CANN consumes copy executors even when marked repeatable.

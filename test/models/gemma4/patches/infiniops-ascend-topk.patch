@@ -1,0 +1,109 @@
+diff --git a/src/native/ascend/ops/topk/kernel.h b/src/native/ascend/ops/topk/kernel.h
+new file mode 100644
+--- /dev/null
++++ b/src/native/ascend/ops/topk/kernel.h
+@@ -0,0 +1,104 @@
++#ifndef INFINI_OPS_ASCEND_TOPK_KERNEL_H_
++#define INFINI_OPS_ASCEND_TOPK_KERNEL_H_
++
++#include <stdexcept>
++#include <string>
++
++#include "aclnnop/aclnn_topk.h"
++#include "base/topk.h"
++#include "native/ascend/common.h"
++#include "native/ascend/workspace_pool_.h"
++#include "operator.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Topk, Device::Type::kAscend> : public Topk {
++ public:
++  Operator(const Tensor input, const int64_t k, const int64_t dim,
++           const bool largest, const bool sorted, Tensor values, Tensor indices)
++      : Topk(input, k, dim, largest, sorted, values, indices),
++        dim_normalized_(dim < 0 ? dim + static_cast<int64_t>(input.ndim()) : dim),
++        input_cache_(input),
++        values_cache_(values),
++        indices_cache_(indices) {
++    if (!supports(input, k, dim, largest, sorted, values, indices)) {
++      throw std::invalid_argument("Invalid descriptors for Ascend Topk");
++    }
++  }
++
++  static bool supports(const Tensor input, int64_t k, int64_t dim, bool, bool,
++                       const Tensor values, const Tensor indices) {
++    const auto rank = static_cast<int64_t>(input.ndim());
++    if (rank < 1 || rank > 8 || dim < -rank || dim >= rank || k < 0) {
++      return false;
++    }
++    const auto selected_axis = static_cast<std::size_t>(dim < 0 ? dim + rank : dim);
++    const auto dtype = input.dtype();
++    if ((dtype != DataType::kFloat16 && dtype != DataType::kBFloat16 &&
++         dtype != DataType::kFloat32) ||
++        static_cast<std::size_t>(k) > input.shape()[selected_axis] ||
++        values.ndim() != input.ndim() || indices.ndim() != input.ndim() ||
++        values.dtype() != dtype || indices.dtype() != DataType::kInt64 ||
++        values.device() != input.device() || indices.device() != input.device() ||
++        (values.numel() && (values.HasBroadcastDim() || indices.HasBroadcastDim()))) {
++      return false;
++    }
++    for (std::size_t axis = 0; axis < input.ndim(); ++axis) {
++      const auto extent = axis == selected_axis
++                              ? static_cast<std::size_t>(k)
++                              : input.shape()[axis];
++      if (values.shape()[axis] != extent || indices.shape()[axis] != extent) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  ~Operator() {
++    if (!ascend::IsAclRuntimeAlive()) return;
++    input_cache_.release();
++    values_cache_.release();
++    indices_cache_.release();
++  }
++
++  void operator()(const Tensor input, const int64_t k, const int64_t dim,
++                  const bool largest, const bool sorted, Tensor values,
++                  Tensor indices) const override {
++    if (k != k_ || dim != dim_ || largest != largest_ || sorted != sorted_) {
++      throw std::invalid_argument("Ascend Topk parameters changed after descriptor creation");
++    }
++    if (!values.numel()) return;
++
++    auto stream = static_cast<aclrtStream>(stream_);
++    auto* input_desc = input_cache_.get(const_cast<void*>(input.data()));
++    auto* values_desc = values_cache_.get(values.data());
++    auto* indices_desc = indices_cache_.get(indices.data());
++    uint64_t bytes = 0;
++    aclOpExecutor* executor = nullptr;
++    // CANN requires sorted=true. A sorted result also satisfies sorted=false.
++    Check(aclnnTopkGetWorkspaceSize(input_desc, k, dim_normalized_, largest,
++                                    true, values_desc, indices_desc, &bytes,
++                                    &executor),
++          "aclnnTopkGetWorkspaceSize");
++    auto& workspace = ascend::GetWorkspacePool().Ensure(stream, bytes);
++    Check(aclnnTopk(workspace.buf, bytes, executor, stream), "aclnnTopk");
++  }
++
++ private:
++  static void Check(aclnnStatus status, const char* operation) {
++    if (status != ACL_SUCCESS) {
++      throw std::runtime_error(std::string(operation) + " failed with ACL status " +
++                               std::to_string(status));
++    }
++  }
++
++  int64_t dim_normalized_;
++  mutable ascend::AclTensorCache input_cache_;
++  mutable ascend::AclTensorCache values_cache_;
++  mutable ascend::AclTensorCache indices_cache_;
++};
++
++}  // namespace infini::ops
++
++#endif  // INFINI_OPS_ASCEND_TOPK_KERNEL_H_

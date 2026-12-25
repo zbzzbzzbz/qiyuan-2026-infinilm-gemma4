@@ -1,0 +1,176 @@
+diff --git a/src/native/ascend/ops/floating_unary.h b/src/native/ascend/ops/floating_unary.h
+new file mode 100644
+index 0000000..7f8cc04
+--- /dev/null
++++ b/src/native/ascend/ops/floating_unary.h
+@@ -0,0 +1,91 @@
++#ifndef INFINI_OPS_ASCEND_FLOATING_UNARY_H_
++#define INFINI_OPS_ASCEND_FLOATING_UNARY_H_
++
++#include <stdexcept>
++#include <string>
++
++#include "aclnn_copy.h"
++#include "native/ascend/common.h"
++#include "native/ascend/error_.h"
++#include "native/ascend/workspace_pool_.h"
++
++namespace infini::ops::ascend {
++
++inline void ValidateFloatingUnary(const Tensor& input, const Tensor& output,
++                                  const char* name) {
++  const auto dtype = input.dtype();
++  if (input.device() != output.device() || input.shape() != output.shape() ||
++      dtype != output.dtype() || input.ndim() > 8 || output.HasBroadcastDim() ||
++      (dtype != DataType::kFloat32 && dtype != DataType::kFloat16 &&
++       dtype != DataType::kBFloat16)) {
++    throw std::invalid_argument(std::string(name) +
++                                " requires matching Ascend floating tensors");
++  }
++}
++
++inline void CheckUnaryStatus(int64_t status, const char* operation) {
++  if (status != ACL_SUCCESS) {
++    throw std::runtime_error(std::string(operation) + " failed with ACL status " +
++                             std::to_string(status));
++  }
++}
++
++inline AclTensorOwner MakeUnaryDescriptor(const Tensor& tensor) {
++  auto* descriptor = BuildAclTensor(tensor);
++  if (!descriptor) {
++    throw std::runtime_error("aclCreateTensor failed for Ascend unary operator");
++  }
++  return OwnAclTensor(descriptor);
++}
++
++inline void* UnaryWorkspace(aclrtStream stream, uint64_t bytes,
++                            const char* slot = "workspace") {
++  if (!bytes) return nullptr;
++  auto* workspace = GetWorkspacePool().Ensure(stream, bytes, slot).buf;
++  if (!workspace) {
++    throw std::runtime_error("Ascend unary workspace allocation failed");
++  }
++  return workspace;
++}
++
++template <class Query, class Launch>
++void RunFloatingUnary(const Tensor& input, const Tensor& output,
++                      aclrtStream stream, Query query, Launch launch,
++                      const char* query_name, const char* launch_name) {
++  if (!output.numel()) return;
++
++  // ACLNN's out-of-place operators receive separate storage on in-place calls.
++  const bool inplace = input.data() == output.data();
++  const auto destination = inplace
++      ? Tensor{UnaryWorkspace(stream, output.numel() * output.element_size(),
++                              "floating_unary_output"),
++               output.shape(), output.dtype(), output.device()}
++      : output;
++
++  auto source_descriptor = MakeUnaryDescriptor(input);
++  auto destination_descriptor = MakeUnaryDescriptor(destination);
++  uint64_t bytes = 0;
++  aclOpExecutor* executor = nullptr;
++  CheckUnaryStatus(query(source_descriptor.get(), destination_descriptor.get(),
++                         &bytes, &executor),
++                   query_name);
++  CheckUnaryStatus(launch(UnaryWorkspace(stream, bytes), bytes, executor, stream),
++                   launch_name);
++
++  if (inplace) {
++    auto output_descriptor = MakeUnaryDescriptor(output);
++    bytes = 0;
++    executor = nullptr;
++    CheckUnaryStatus(aclnnInplaceCopyGetWorkspaceSize(
++                         output_descriptor.get(), destination_descriptor.get(),
++                         &bytes, &executor),
++                     "aclnnInplaceCopyGetWorkspaceSize");
++    CheckUnaryStatus(aclnnInplaceCopy(UnaryWorkspace(stream, bytes), bytes,
++                                      executor, stream),
++                     "aclnnInplaceCopy");
++  }
++}
++
++}  // namespace infini::ops::ascend
++
++#endif
+diff --git a/src/native/ascend/ops/gelu/kernel.h b/src/native/ascend/ops/gelu/kernel.h
+new file mode 100644
+index 0000000..4792fce
+--- /dev/null
++++ b/src/native/ascend/ops/gelu/kernel.h
+@@ -0,0 +1,41 @@
++#ifndef INFINI_OPS_ASCEND_GELU_KERNEL_H_
++#define INFINI_OPS_ASCEND_GELU_KERNEL_H_
++
++#include "aclnnop/aclnn_gelu_v2.h"
++#include "base/gelu.h"
++#include "native/ascend/ops/floating_unary.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Gelu, Device::Type::kAscend> : public Gelu {
++ public:
++  Operator(const Tensor input, const std::string approximate, Tensor output)
++      : Gelu(input, approximate, output) {
++    ascend::ValidateFloatingUnary(input, output, "Gelu");
++  }
++
++  void operator()(const Tensor input, const std::string approximate,
++                  Tensor output) const override {
++    if (approximate != approximate_) {
++      throw std::invalid_argument("Gelu approximation changed after creation");
++    }
++    if (approximate != "none" && approximate != "tanh") {
++      throw std::invalid_argument("Unsupported Gelu approximation");
++    }
++
++    // aclnnGeluV2 uses 0 for erf and 1 for the tanh approximation.
++    const int64_t mode = approximate == "tanh" ? 1 : 0;
++    ascend::RunFloatingUnary(
++        input, output, static_cast<aclrtStream>(stream_),
++        [mode](const aclTensor* x, aclTensor* y, uint64_t* bytes,
++               aclOpExecutor** executor) {
++          return aclnnGeluV2GetWorkspaceSize(x, mode, y, bytes, executor);
++        },
++        aclnnGeluV2, "aclnnGeluV2GetWorkspaceSize", "aclnnGeluV2");
++  }
++};
++
++}  // namespace infini::ops
++
++#endif
+diff --git a/src/native/ascend/ops/tanh/kernel.h b/src/native/ascend/ops/tanh/kernel.h
+new file mode 100644
+index 0000000..86aafda
+--- /dev/null
++++ b/src/native/ascend/ops/tanh/kernel.h
+@@ -0,0 +1,26 @@
++#ifndef INFINI_OPS_ASCEND_TANH_KERNEL_H_
++#define INFINI_OPS_ASCEND_TANH_KERNEL_H_
++
++#include "aclnnop/aclnn_tanh.h"
++#include "base/tanh.h"
++#include "native/ascend/ops/floating_unary.h"
++
++namespace infini::ops {
++
++template <>
++class Operator<Tanh, Device::Type::kAscend> : public Tanh {
++ public:
++  Operator(const Tensor input, Tensor output) : Tanh(input, output) {
++    ascend::ValidateFloatingUnary(input, output, "Tanh");
++  }
++
++  void operator()(const Tensor input, Tensor output) const override {
++    ascend::RunFloatingUnary(input, output, static_cast<aclrtStream>(stream_),
++                             aclnnTanhGetWorkspaceSize, aclnnTanh,
++                             "aclnnTanhGetWorkspaceSize", "aclnnTanh");
++  }
++};
++
++}  // namespace infini::ops
++
++#endif
